@@ -1,0 +1,270 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public student or instructor display profile without PII fields.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "photoURL", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII record containing a user's verified email address.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "Submission": {
+      "title": "Submission",
+      "description": "A graded student code submission and deterministic simulation outcome.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "studentEmail": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "problem": {
+          "type": "string",
+          "enum": ["dining_philosophers", "sleeping_barber", "readers_writers"]
+        },
+        "language": {
+          "type": "string",
+          "enum": ["python", "c"]
+        },
+        "analysisStatus": {
+          "type": "string",
+          "enum": [
+            "ANALYSIS_COMPLETED",
+            "UNSUPPORTED_CODE",
+            "AMBIGUOUS_CONTROL_FLOW",
+            "MISSING_SYNCHRONIZATION_DETAILS",
+            "IR_SCHEMA_INVALID",
+            "IR_SEMANTIC_INVALID",
+            "AI_PROVIDER_ERROR"
+          ]
+        },
+        "letterGrade": {
+          "type": "string",
+          "enum": ["A+", "A", "A-", "B+", "B", "B-", "C+", "C", "C-", "D", "F", "—"]
+        },
+        "numericScore": {
+          "type": "number"
+        },
+        "deadlocked": {
+          "type": "boolean"
+        },
+        "violationCount": {
+          "type": "integer"
+        },
+        "strategySummary": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "studentName",
+        "studentEmail",
+        "problem",
+        "language",
+        "analysisStatus",
+        "letterGrade",
+        "deadlocked",
+        "violationCount",
+        "strategySummary",
+        "code",
+        "createdAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Marker document granting administrator access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedAt"]
+    },
+    "AuthenticityReport": {
+      "title": "AuthenticityReport",
+      "description": "Observable code quality, documentation, API, similarity, and style signals with review audit trail. Separate from A+-F grading and never contains an AI probability score.",
+      "type": "object",
+      "properties": {
+        "submissionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "problem": {
+          "type": "string",
+          "enum": ["dining_philosophers", "sleeping_barber", "readers_writers"]
+        },
+        "language": {
+          "type": "string",
+          "enum": ["python", "c"]
+        },
+        "detectorVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "reviewStatus": {
+          "type": "string",
+          "enum": ["pending", "under_review", "needs_student_explanation", "dismissed", "resolved"]
+        },
+        "signals": {
+          "type": "array"
+        },
+        "similarityMatches": {
+          "type": "array"
+        },
+        "instructorNotes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "studentResponse": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "auditTrail": {
+          "type": "array"
+        },
+        "aiExplanation": {
+          "type": "string",
+          "maxLength": 1600
+        },
+        "aiQuestions": {
+          "type": "array"
+        },
+        "aiUncertainty": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "submissionId",
+        "ownerId",
+        "problem",
+        "language",
+        "detectorVersion",
+        "reviewStatus",
+        "signals",
+        "similarityMatches",
+        "instructorNotes",
+        "studentResponse",
+        "auditTrail",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Student and instructor display profiles (no email PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII document storing the user's verified email address."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/Submission" },
+      "description": "Submitted student solutions, deterministic grades, and outcomes."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Explicit admin membership markers."
+    },
+    "/authenticity_reports/{submissionId}": {
+      "schema": { "$ref": "#/entities/AuthenticityReport" },
+      "description": "Versioned deterministic code authenticity findings and instructor review audit trail."
+    }
+  }
+}

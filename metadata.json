@@ -1,0 +1,6 @@
+{
+  "name": "Semaphore Quest",
+  "description": "Interactive pixel-art Operating Systems concurrency game and Gemini-powered semaphore code validation platform for Dining Philosophers, Sleeping Barber, and Readers-Writers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

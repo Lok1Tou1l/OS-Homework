@@ -1,0 +1,325 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Default-deny catch-all safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened global primitive helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'touillokman14@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // 3. Entity validation blueprints (strict key & boundary checks)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.photoURL is string && data.photoURL.size() <= 600
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateUserInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubmission(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'studentName',
+          'studentEmail',
+          'problem',
+          'language',
+          'analysisStatus',
+          'letterGrade',
+          'deadlocked',
+          'violationCount',
+          'strategySummary',
+          'code',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'studentName',
+          'studentEmail',
+          'problem',
+          'language',
+          'analysisStatus',
+          'letterGrade',
+          'numericScore',
+          'deadlocked',
+          'violationCount',
+          'strategySummary',
+          'code',
+          'createdAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
+        && data.studentEmail is string && data.studentEmail.size() >= 3 && data.studentEmail.size() <= 254
+        && data.problem in ['dining_philosophers', 'sleeping_barber', 'readers_writers']
+        && data.language in ['python', 'c']
+        && data.analysisStatus in [
+          'ANALYSIS_COMPLETED',
+          'UNSUPPORTED_CODE',
+          'AMBIGUOUS_CONTROL_FLOW',
+          'MISSING_SYNCHRONIZATION_DETAILS',
+          'IR_SCHEMA_INVALID',
+          'IR_SEMANTIC_INVALID',
+          'AI_PROVIDER_ERROR'
+        ]
+        && data.letterGrade in ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'C-', 'D', 'F', '—']
+        && (!('numericScore' in data) || data.numericScore == null || (data.numericScore is number && data.numericScore >= 0 && data.numericScore <= 100))
+        && data.deadlocked is bool
+        && data.violationCount is int && data.violationCount >= 0 && data.violationCount <= 10000
+        && data.strategySummary is string && data.strategySummary.size() <= 600
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 16000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, adminId) {
+      return data.keys().hasAll(['uid', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'grantedAt'])
+        && data.uid is string && data.uid == adminId && isValidId(data.uid)
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidAuthenticityReport(data, submissionId) {
+      return data.keys().hasAll([
+          'submissionId',
+          'ownerId',
+          'problem',
+          'language',
+          'detectorVersion',
+          'reviewStatus',
+          'signals',
+          'similarityMatches',
+          'instructorNotes',
+          'studentResponse',
+          'auditTrail',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'submissionId',
+          'ownerId',
+          'problem',
+          'language',
+          'detectorVersion',
+          'reviewStatus',
+          'signals',
+          'similarityMatches',
+          'instructorNotes',
+          'studentResponse',
+          'auditTrail',
+          'aiExplanation',
+          'aiQuestions',
+          'aiUncertainty',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.submissionId is string && data.submissionId == submissionId && isValidId(data.submissionId)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.problem in ['dining_philosophers', 'sleeping_barber', 'readers_writers']
+        && data.language in ['python', 'c']
+        && data.detectorVersion is string && data.detectorVersion.size() >= 1 && data.detectorVersion.size() <= 32
+        && data.reviewStatus in ['pending', 'under_review', 'needs_student_explanation', 'dismissed', 'resolved']
+        && data.signals is list && data.signals.size() <= 30
+        && (data.signals.size() == 0 || data.signals[0] is map)
+        && data.similarityMatches is list && data.similarityMatches.size() <= 10
+        && (data.similarityMatches.size() == 0 || data.similarityMatches[0] is map)
+        && data.instructorNotes is string && data.instructorNotes.size() <= 2000
+        && data.studentResponse is string && data.studentResponse.size() <= 1500
+        && data.auditTrail is list && data.auditTrail.size() <= 40
+        && (data.auditTrail.size() == 0 || data.auditTrail[0] is map)
+        && (!('aiExplanation' in data) || (data.aiExplanation is string && data.aiExplanation.size() <= 1600))
+        && (!('aiQuestions' in data) || (data.aiQuestions is list && data.aiQuestions.size() <= 6 && (data.aiQuestions.size() == 0 || data.aiQuestions[0] is string)))
+        && (!('aiUncertainty' in data) || (data.aiUncertainty is string && data.aiUncertainty.size() <= 800))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Users collection (no PII fields)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().uid == existing().uid
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // 5. Split private PII collection (email isolated strictly to owner or admin)
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow list: if isAdmin();
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidPrivateUserInfo(incoming(), userId)
+          && incoming().email == request.auth.token.email
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isValidPrivateUserInfo(incoming(), userId)
+          && (
+            isAdmin() ||
+            (
+              isOwner(userId)
+              && incoming().uid == existing().uid
+              && incoming().email == request.auth.token.email
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+    }
+
+    // 6. Submissions & grades collection
+    match /submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && (
+        isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerified()
+        && isValidId(submissionId)
+        && isValidSubmission(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().studentEmail == request.auth.token.email
+        && incoming().createdAt == request.time;
+
+      // Graded submissions are immutable for students; only admin may update/correct if needed.
+      allow update: if isVerified()
+        && isValidId(submissionId)
+        && isValidSubmission(incoming())
+        && isAdmin()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+
+      allow delete: if isValidId(submissionId) && isAdmin();
+    }
+
+    // 7. Explicit admin marker collection (cannot be self-assigned)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(adminId)
+        && isValidAdminRecord(incoming(), adminId)
+        && incoming().grantedAt == request.time;
+      allow delete: if isValidId(adminId) && isAdmin();
+    }
+
+    // 8. Code authenticity reports (separate from grades; no AI probability score)
+    match /authenticity_reports/{submissionId} {
+      allow get: if isValidId(submissionId) && (
+        isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerId == request.auth.uid);
+
+      // On submission, the signed-in owner stores the initial deterministic pending report.
+      allow create: if isVerified()
+        && isValidId(submissionId)
+        && isValidAuthenticityReport(incoming(), submissionId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().reviewStatus == 'pending'
+        && incoming().instructorNotes == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/submissions/$(submissionId));
+
+      allow update: if isVerified()
+        && isValidId(submissionId)
+        && isValidAuthenticityReport(incoming(), submissionId)
+        && incoming().submissionId == existing().submissionId
+        && incoming().ownerId == existing().ownerId
+        && incoming().detectorVersion == existing().detectorVersion
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Verified admin can update review workflow, decisions, notes, audit trail, and optional summary.
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'reviewStatus',
+              'signals',
+              'instructorNotes',
+              'auditTrail',
+              'aiExplanation',
+              'aiQuestions',
+              'aiUncertainty',
+              'updatedAt'
+            ])
+          ) ||
+          // Tier 2: Student owner can ONLY add contextual explanation text (cannot alter signals or reviewStatus).
+          (
+            isOwner(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['studentResponse', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(submissionId) && isAdmin();
+    }
+  }
+}
