@@ -236,6 +236,8 @@ service cloud.firestore {
     }
 
     // 6. Submissions & grades collection
+    // Students are restricted to one submission per challenge using deterministic ID: {uid}_{problem}.
+    // Admin may create arbitrary IDs for testing and may delete a submission to allow a retake.
     match /submissions/{submissionId} {
       allow get: if isValidId(submissionId) && (
         isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid)
@@ -247,7 +249,8 @@ service cloud.firestore {
         && isValidSubmission(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().studentEmail == request.auth.token.email
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (isAdmin() || submissionId == request.auth.uid + '_' + incoming().problem);
 
       // Graded submissions are immutable for students; only admin may update/correct if needed.
       allow update: if isVerified()
@@ -287,7 +290,8 @@ service cloud.firestore {
         && incoming().instructorNotes == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/submissions/$(submissionId));
+        && exists(/databases/$(database)/documents/submissions/$(submissionId))
+        && get(/databases/$(database)/documents/submissions/$(submissionId)).data.ownerId == request.auth.uid;
 
       allow update: if isVerified()
         && isValidId(submissionId)

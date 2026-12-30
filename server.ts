@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import path from 'path';
 import { GoogleGenAI } from '@google/genai';
@@ -12,6 +13,31 @@ import {
 } from './shared/ir.ts';
 import { analyzeSourceStatically, detectLanguage } from './shared/languageAdapter.ts';
 import { validateIR } from './shared/irValidator.ts';
+import {
+  ADMIN_EMAIL,
+  SessionPayload,
+  authenticateUser,
+  createSubmissionRecord,
+  deleteSubmissionByAdmin,
+  getPublicUserById,
+  listAllAuthenticityReportsAdmin,
+  listAllSubmissionsAdmin,
+  listAllUsersAdmin,
+  listAuthenticityReportsForUser,
+  listSubmissionsForUser,
+  registerStudent,
+  saveInitialAuthenticityReport,
+  updateAuthenticityReportAdmin,
+  updateAuthenticityStudentResponse,
+  verifySessionToken,
+  warmStore,
+} from './server/localAuthStore.ts';
+import type {
+  AuditTrailEntry,
+  AuthenticitySignal,
+  ReviewStatus,
+  SimilarityMatch,
+} from './shared/authenticity.ts';
 
 const PORT = 3000;
 const MODEL_NAME = 'gemini-helium';
@@ -51,6 +77,106 @@ function getClientIp(req: express.Request): string {
     return forwarded.split(',')[0].trim();
   }
   return req.socket.remoteAddress || 'local';
+}
+
+// Separate stricter rate limiter for authentication attempts
+const authBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkAuthRateLimit(ip: string): boolean {
+  const now = Date.now();
+  if (authBuckets.size > 500) {
+    for (const [k, v] of authBuckets.entries()) {
+      if (v.resetAt <= now) authBuckets.delete(k);
+    }
+  }
+  const bucket = authBuckets.get(ip);
+  if (!bucket || bucket.resetAt <= now) {
+    authBuckets.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return true;
+  }
+  if (bucket.count >= 15) return false;
+  bucket.count += 1;
+  return true;
+}
+
+type AuthenticatedRequest = express.Request & { authUser?: SessionPayload };
+
+function extractBearerToken(req: express.Request): string | null {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null;
+  const token = header.slice('Bearer '.length).trim();
+  return token.length > 0 ? token : null;
+}
+
+function requireAuth(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const token = extractBearerToken(req);
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
+  }
+  req.authUser = payload;
+  next();
+}
+
+function requireAdmin(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const token = extractBearerToken(req);
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
+  }
+  if (payload.role !== 'admin') {
+    res.status(403).json({ error: 'Admin access required.' });
+    return;
+  }
+  req.authUser = payload;
+  next();
+}
+
+function timingSafeSecretEquals(candidate: string, expected: string): boolean {
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function requireAdminOrSyncKey(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const configuredKey = process.env.SYNC_API_KEY?.trim() || '';
+  const apiKeyHeader = req.headers['x-api-key'];
+  const bearer = extractBearerToken(req);
+
+  if (configuredKey.length >= 16) {
+    if (typeof apiKeyHeader === 'string' && timingSafeSecretEquals(apiKeyHeader.trim(), configuredKey)) {
+      next();
+      return;
+    }
+    if (bearer && timingSafeSecretEquals(bearer, configuredKey)) {
+      next();
+      return;
+    }
+  }
+
+  const payload = verifySessionToken(bearer);
+  if (payload && payload.role === 'admin') {
+    req.authUser = payload;
+    next();
+    return;
+  }
+
+  res.status(401).json({
+    error: 'Unauthorized. Provide a valid X-API-Key matching SYNC_API_KEY or an admin Bearer token.',
+  });
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -269,7 +395,309 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.post('/api/analyze', async (req, res) => {
+// Lightweight keep-alive target for Vercel Cron or external uptime monitors (zero PII)
+app.get('/api/keepalive', (_req, res) => {
+  warmStore();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    warm: true,
+    ts: new Date().toISOString(),
+  });
+});
+
+// --- Local Email/Password Authentication Routes ---
+app.get('/api/auth/status', (_req, res) => {
+  res.json({
+    adminEmail: ADMIN_EMAIL,
+  });
+});
+
+app.post('/api/auth/register', (req, res) => {
+  const ip = getClientIp(req);
+  if (!checkAuthRateLimit(ip)) {
+    res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+    return;
+  }
+  const body = req.body as { email?: unknown; displayName?: unknown; password?: unknown };
+  const email = typeof body?.email === 'string' ? body.email : '';
+  const displayName = typeof body?.displayName === 'string' ? body.displayName : '';
+  const password = typeof body?.password === 'string' ? body.password : '';
+  try {
+    const result = registerStudent(email, displayName, password);
+    res.status(201).json(result);
+  } catch (err) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'INVALID_EMAIL') {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (code === 'EMAIL_RESERVED') {
+      res.status(403).json({ error: 'This email is reserved for the instructor account.' });
+      return;
+    }
+    if (code === 'INVALID_PASSWORD') {
+      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      return;
+    }
+    if (code === 'EMAIL_EXISTS') {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+    res.status(400).json({ error: 'Could not create account.' });
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const ip = getClientIp(req);
+  if (!checkAuthRateLimit(ip)) {
+    res.status(429).json({ error: 'Too many sign-in attempts. Please wait a moment.' });
+    return;
+  }
+  const body = req.body as { email?: unknown; password?: unknown };
+  const email = typeof body?.email === 'string' ? body.email : '';
+  const password = typeof body?.password === 'string' ? body.password : '';
+  const result = authenticateUser(email, password);
+  if (!result) {
+    res.status(401).json({ error: 'Invalid email or password.' });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+  const user = req.authUser!;
+  const live = getPublicUserById(user.uid);
+  res.json({
+    user: live || {
+      uid: user.uid,
+      email: user.email,
+      displayName: user.displayName,
+      role: user.role,
+      createdAt: '',
+      updatedAt: '',
+    },
+  });
+});
+
+// --- Student Submissions & Authenticity Routes ---
+app.get('/api/submissions/mine', requireAuth, (req: AuthenticatedRequest, res) => {
+  const submissions = listSubmissionsForUser(req.authUser!.uid);
+  res.json({ submissions });
+});
+
+app.post('/api/submissions', requireAuth, (req: AuthenticatedRequest, res) => {
+  const body = req.body as {
+    problem?: string;
+    language?: string;
+    analysisStatus?: string;
+    letterGrade?: string;
+    numericScore?: number | null;
+    deadlocked?: boolean;
+    violationCount?: number;
+    strategySummary?: string;
+    code?: string;
+  };
+  try {
+    const submission = createSubmissionRecord(req.authUser!, {
+      problem: String(body?.problem ?? ''),
+      language: String(body?.language ?? 'python'),
+      analysisStatus: String(body?.analysisStatus ?? 'ANALYSIS_COMPLETED'),
+      letterGrade: String(body?.letterGrade ?? '—'),
+      numericScore:
+        body?.numericScore === null || body?.numericScore === undefined
+          ? null
+          : Number(body.numericScore),
+      deadlocked: Boolean(body?.deadlocked),
+      violationCount: Number(body?.violationCount ?? 0),
+      strategySummary: String(body?.strategySummary ?? ''),
+      code: String(body?.code ?? ''),
+    });
+    res.status(201).json({ submission });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'ALREADY_SUBMITTED') {
+      res.status(409).json({
+        error: 'You have already used your one-time submission for this challenge.',
+        code: 'ALREADY_SUBMITTED',
+      });
+      return;
+    }
+    res.status(400).json({ error: 'Could not save submission.' });
+  }
+});
+
+app.get('/api/authenticity/mine', requireAuth, (req: AuthenticatedRequest, res) => {
+  const reports = listAuthenticityReportsForUser(req.authUser!.uid);
+  res.json({ reports });
+});
+
+app.post('/api/authenticity', requireAuth, (req: AuthenticatedRequest, res) => {
+  const body = req.body as {
+    submissionId?: string;
+    detectorVersion?: string;
+    signals?: AuthenticitySignal[];
+    similarityMatches?: SimilarityMatch[];
+    auditTrail?: AuditTrailEntry[];
+  };
+  const submissionId = typeof body?.submissionId === 'string' ? body.submissionId : '';
+  if (!submissionId) {
+    res.status(400).json({ error: 'submissionId is required.' });
+    return;
+  }
+  try {
+    const report = saveInitialAuthenticityReport(req.authUser!, submissionId, {
+      detectorVersion: String(body?.detectorVersion ?? '0.1.0'),
+      signals: Array.isArray(body?.signals) ? body.signals : [],
+      similarityMatches: Array.isArray(body?.similarityMatches) ? body.similarityMatches : [],
+      auditTrail: Array.isArray(body?.auditTrail) ? body.auditTrail : undefined,
+    });
+    res.status(201).json({ report });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'FORBIDDEN') {
+      res.status(403).json({ error: 'Not allowed to modify this report.' });
+      return;
+    }
+    if (code === 'SUBMISSION_NOT_FOUND') {
+      res.status(404).json({ error: 'Submission not found.' });
+      return;
+    }
+    res.status(400).json({ error: 'Could not save authenticity report.' });
+  }
+});
+
+app.patch('/api/authenticity/:submissionId/response', requireAuth, (req: AuthenticatedRequest, res) => {
+  const submissionId = String(req.params.submissionId || '');
+  const body = req.body as { studentResponse?: unknown };
+  const text = typeof body?.studentResponse === 'string' ? body.studentResponse : '';
+  try {
+    const report = updateAuthenticityStudentResponse(req.authUser!, submissionId, text);
+    res.json({ report });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'FORBIDDEN') {
+      res.status(403).json({ error: 'Not allowed to update this report.' });
+      return;
+    }
+    if (code === 'REPORT_NOT_FOUND') {
+      res.status(404).json({ error: 'Report not found.' });
+      return;
+    }
+    res.status(400).json({ error: 'Could not save response.' });
+  }
+});
+
+// --- Admin-only Database & Review Routes ---
+app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  res.json({
+    submissions: listAllSubmissionsAdmin(),
+    users: listAllUsersAdmin(),
+    reports: listAllAuthenticityReportsAdmin(),
+  });
+});
+
+app.get('/api/admin/export', requireAdmin, (_req, res) => {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    users: listAllUsersAdmin(),
+    submissions: listAllSubmissionsAdmin(),
+    authenticityReports: listAllAuthenticityReportsAdmin(),
+  };
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="semaphore-quest-backup.json"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(JSON.stringify(payload, null, 2));
+});
+
+// Machine-readable pull endpoint for external Python scripts (protected by SYNC_API_KEY or admin token)
+app.get('/api/data/pull', requireAdminOrSyncKey, (req, res) => {
+  const ip = getClientIp(req);
+  if (!checkRateLimit(ip)) {
+    res.status(429).json({ error: 'Rate limit reached. Please wait a moment.' });
+    return;
+  }
+
+  const rawType = typeof req.query.type === 'string' ? req.query.type.toLowerCase() : 'all';
+  const users = listAllUsersAdmin();
+  const submissions = listAllSubmissionsAdmin();
+  const authenticityReports = listAllAuthenticityReportsAdmin();
+
+  const base = {
+    exportedAt: new Date().toISOString(),
+    counts: {
+      users: users.length,
+      submissions: submissions.length,
+      authenticityReports: Object.keys(authenticityReports).length,
+    },
+  };
+
+  res.setHeader('Cache-Control', 'no-store');
+
+  if (rawType === 'grades' || rawType === 'submissions') {
+    res.json({ ...base, submissions });
+    return;
+  }
+  if (rawType === 'students' || rawType === 'users') {
+    res.json({ ...base, users });
+    return;
+  }
+  if (rawType === 'reports' || rawType === 'authenticity') {
+    res.json({ ...base, authenticityReports });
+    return;
+  }
+  res.json({ ...base, users, submissions, authenticityReports });
+});
+
+app.delete('/api/admin/submissions/:submissionId', requireAdmin, (req, res) => {
+  const submissionId = String(req.params.submissionId || '');
+  const deleted = deleteSubmissionByAdmin(submissionId);
+  if (!deleted) {
+    res.status(404).json({ error: 'Submission not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.patch('/api/admin/authenticity/:submissionId', requireAdmin, (req, res) => {
+  const submissionId = String(req.params.submissionId || '');
+  const body = req.body as {
+    reviewStatus?: ReviewStatus;
+    signals?: AuthenticitySignal[];
+    similarityMatches?: SimilarityMatch[];
+    instructorNotes?: string;
+    auditTrail?: AuditTrailEntry[];
+    aiExplanation?: string;
+    aiQuestions?: string[];
+    aiUncertainty?: string;
+  };
+  try {
+    const report = updateAuthenticityReportAdmin(submissionId, {
+      reviewStatus: (body?.reviewStatus || 'pending') as ReviewStatus,
+      signals: Array.isArray(body?.signals) ? body.signals : [],
+      similarityMatches: Array.isArray(body?.similarityMatches) ? body.similarityMatches : undefined,
+      instructorNotes: String(body?.instructorNotes ?? ''),
+      auditTrail: Array.isArray(body?.auditTrail) ? body.auditTrail : [],
+      aiExplanation: typeof body?.aiExplanation === 'string' ? body.aiExplanation : undefined,
+      aiQuestions: Array.isArray(body?.aiQuestions) ? body.aiQuestions : undefined,
+      aiUncertainty: typeof body?.aiUncertainty === 'string' ? body.aiUncertainty : undefined,
+    });
+    res.json({ report });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'REPORT_NOT_FOUND') {
+      res.status(404).json({ error: 'Report not found.' });
+      return;
+    }
+    res.status(400).json({ error: 'Could not update authenticity report.' });
+  }
+});
+
+app.post('/api/analyze', requireAuth, async (req, res) => {
   const ip = getClientIp(req);
   if (!checkRateLimit(ip)) {
     res.status(429).json({
@@ -547,7 +975,7 @@ app.post('/api/analyze', async (req, res) => {
   } satisfies AnalysisResponse);
 });
 
-app.post('/api/explain', async (req, res) => {
+app.post('/api/explain', requireAuth, async (req, res) => {
   const ip = getClientIp(req);
   if (!checkRateLimit(ip)) {
     res.status(429).json({ error: 'Rate limit reached. Please wait a moment.' });
@@ -626,7 +1054,7 @@ const AUTH_EXPLAIN_SCHEMA = {
   required: ['summary', 'suggested_questions', 'uncertainty_notes'],
 };
 
-app.post('/api/authenticity/explain', async (req, res) => {
+app.post('/api/authenticity/explain', requireAdmin, async (req, res) => {
   const ip = getClientIp(req);
   if (!checkRateLimit(ip)) {
     res.status(429).json({ error: 'Rate limit reached. Please wait a moment.' });

@@ -18,15 +18,16 @@ import {
 } from '../../shared/authenticity.ts';
 import {
   StoredSubmission,
+  getAuthHeaders,
   saveAuthenticityReport,
   updateAuthenticityReviewAdmin,
-  auth,
-} from '../lib/firebase.ts';
+} from '../lib/clientAuth.ts';
 
 interface AuthenticityReportPanelProps {
   submission: StoredSubmission;
   allSubmissions: StoredSubmission[];
   report: AuthenticityReportData | null;
+  adminEmail: string;
   onReportUpdated: (updated: AuthenticityReportData) => void;
 }
 
@@ -49,6 +50,7 @@ export function AuthenticityReportPanel({
   submission,
   allSubmissions,
   report,
+  adminEmail,
   onReportUpdated,
 }: AuthenticityReportPanelProps) {
   const [signals, setSignals] = useState<AuthenticitySignal[]>(report?.signals ?? []);
@@ -99,7 +101,7 @@ export function AuthenticityReportPanel({
 
       const entry: AuditTrailEntry = {
         at: new Date().toISOString(),
-        actor: auth.currentUser?.email || 'admin',
+        actor: adminEmail || 'admin',
         action: 'peer_similarity_run',
         detail: `Re-ran deterministic checks v${output.detectorVersion} across ${peers.length} peer submission(s): ${output.signals.length} signal(s), ${output.similarityMatches.length} similarity match(es).`,
       };
@@ -113,17 +115,12 @@ export function AuthenticityReportPanel({
         await updateAuthenticityReviewAdmin(submission.id, {
           reviewStatus,
           signals: output.signals,
+          similarityMatches: output.similarityMatches,
           instructorNotes,
           auditTrail: nextTrail,
         });
-      } else if (auth.currentUser) {
-        await saveAuthenticityReport(
-          auth.currentUser,
-          submission.id,
-          submission.problem,
-          submission.language,
-          output
-        );
+      } else {
+        await saveAuthenticityReport(submission.id, output, nextTrail);
       }
 
       onReportUpdated({
@@ -165,7 +162,7 @@ export function AuthenticityReportPanel({
       const excerpts = extractLineExcerpts(submission.code, signals);
       const res = await fetch('/api/authenticity/explain', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           language: submission.language,
           problem: submission.problem,
@@ -206,7 +203,7 @@ export function AuthenticityReportPanel({
     try {
       const entry: AuditTrailEntry = {
         at: new Date().toISOString(),
-        actor: auth.currentUser?.email || 'admin',
+        actor: adminEmail || 'admin',
         action: 'review_updated',
         detail: `Status set to "${REVIEW_LABELS[reviewStatus]}".`,
       };
@@ -214,6 +211,7 @@ export function AuthenticityReportPanel({
       await updateAuthenticityReviewAdmin(submission.id, {
         reviewStatus,
         signals,
+        similarityMatches,
         instructorNotes,
         auditTrail: nextTrail,
         aiExplanation: aiExplanation || undefined,

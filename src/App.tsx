@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   AlertCircle,
   CheckCircle2,
   Loader2,
+  Lock,
   LogOut,
   Pause,
   Play,
@@ -32,18 +32,20 @@ import { CodeEditor } from './components/CodeEditor.tsx';
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import {
+  AlreadySubmittedError,
+  AuthUser,
   StoredSubmission,
-  auth,
   fetchStudentAuthenticityReports,
   fetchStudentSubmissions,
+  getAuthHeaders,
   isUserAdmin,
+  loginWithEmail,
+  registerWithEmail,
   saveAuthenticityReport,
   saveSubmission,
-  signInWithGoogle,
   signOutUser,
-  syncUserProfile,
   updateStudentAuthenticityResponse,
-} from './lib/firebase.ts';
+} from './lib/clientAuth.ts';
 import {
   AuthenticityReportData,
   analyzeCodeAuthenticity,
@@ -53,8 +55,7 @@ import { soundEngine } from './lib/audio.ts';
 type ActiveRoute = ProblemId | 'admin';
 
 export default function App() {
-  const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -87,6 +88,7 @@ export default function App() {
   const [respondingId, setRespondingId] = useState<string | null>(null);
   const [responseDraft, setResponseDraft] = useState('');
   const [responseSavedMsg, setResponseSavedMsg] = useState<string | null>(null);
+  const [confirmingSubmit, setConfirmingSubmit] = useState(false);
 
   const playTimerRef = useRef<number | null>(null);
 
@@ -97,50 +99,42 @@ export default function App() {
     [problemId]
   );
 
-  const currentCode = codeByProblem[problemId] || '';
+  const existingSubmissionForProblem = useMemo(
+    () => myGrades.find((g) => g.problem === problemId) ?? null,
+    [myGrades, problemId]
+  );
+  const isChallengeLocked = !isAdmin && existingSubmissionForProblem !== null;
+
+  const currentCode = isChallengeLocked
+    ? existingSubmissionForProblem.code
+    : codeByProblem[problemId] || '';
   const detectedLang: 'python' | 'c' | null = useMemo(() => {
+    if (isChallengeLocked) return existingSubmissionForProblem.language;
     if (currentCode.trim().length < 6) return null;
     const d = detectLanguage(currentCode);
     return d === 'c' ? 'c' : 'python';
-  }, [currentCode]);
+  }, [currentCode, isChallengeLocked, existingSubmissionForProblem]);
 
   const maxIndex = Math.max(0, (simResult?.events.length ?? 1) - 1);
   const clampedIndex = Math.min(eventIndex, maxIndex);
   const activeEvent = simResult?.events[clampedIndex] || null;
   const activeSnapshot = activeEvent?.snapshot || simResult?.final_snapshot || null;
 
-  // Auth listener & profile sync
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-      if (nextUser) {
-        try {
-          await syncUserProfile(nextUser);
-        } catch {
-          // Non-blocking profile sync notice handled by console telemetry
-        }
-        setGradesLoading(true);
-        try {
-          const [own, ownReps] = await Promise.all([
-            fetchStudentSubmissions(nextUser.uid),
-            fetchStudentAuthenticityReports(nextUser.uid),
-          ]);
-          setMyGrades(own);
-          setMyReports(ownReps);
-        } catch {
-          setMyGrades([]);
-          setMyReports({});
-        } finally {
-          setGradesLoading(false);
-        }
-      } else {
-        setMyGrades([]);
-        setMyReports({});
-        setRoute('dining_philosophers');
-      }
-    });
-    return unsubscribe;
+  const loadUserRecords = useCallback(async () => {
+    setGradesLoading(true);
+    try {
+      const [own, ownReps] = await Promise.all([
+        fetchStudentSubmissions(),
+        fetchStudentAuthenticityReports(),
+      ]);
+      setMyGrades(own);
+      setMyReports(ownReps);
+    } catch {
+      setMyGrades([]);
+      setMyReports({});
+    } finally {
+      setGradesLoading(false);
+    }
   }, []);
 
   // Sound preference sync
@@ -180,13 +174,34 @@ export default function App() {
     };
   }, [isPlaying, clampedIndex, maxIndex, speed, simResult]);
 
-  const handleSignIn = async () => {
+  const handleAuthenticated = async (nextUser: AuthUser) => {
+    setUser(nextUser);
+    setAuthError(null);
+    setRoute('dining_philosophers');
+    await loadUserRecords();
+  };
+
+  const handleLogin = async (email: string, password: string) => {
     setIsSigningIn(true);
     setAuthError(null);
     try {
-      await signInWithGoogle();
-    } catch {
-      setAuthError('Sign-in was cancelled or blocked. Please allow popups and try again.');
+      const nextUser = await loginWithEmail(email, password);
+      await handleAuthenticated(nextUser);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Invalid email or password.');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleRegister = async (email: string, displayName: string, password: string) => {
+    setIsSigningIn(true);
+    setAuthError(null);
+    try {
+      const nextUser = await registerWithEmail(email, displayName, password);
+      await handleAuthenticated(nextUser);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not create account.');
     } finally {
       setIsSigningIn(false);
     }
@@ -200,12 +215,18 @@ export default function App() {
     setAnalysisStatus(null);
     setStrategySummary('');
     setSaveMessage(null);
+    setMyGrades([]);
+    setMyReports({});
+    setConfirmingSubmit(false);
     await signOutUser();
+    setUser(null);
+    setRoute('dining_philosophers');
   };
 
   const handleRouteChange = (nextRoute: ActiveRoute) => {
     if (nextRoute === 'admin' && !isAdmin) return;
     setIsPlaying(false);
+    setConfirmingSubmit(false);
     setRoute(nextRoute);
     if (nextRoute !== 'admin' && nextRoute !== problemId) {
       setSimResult(null);
@@ -220,16 +241,40 @@ export default function App() {
 
   const handleCodeChange = useCallback(
     (next: string) => {
+      if (isChallengeLocked) return;
+      setConfirmingSubmit(false);
       setCodeByProblem((prev) => ({
         ...prev,
         [problemId]: next,
       }));
     },
-    [problemId]
+    [problemId, isChallengeLocked]
   );
 
+  const handleRequestSubmit = () => {
+    if (!user || route === 'admin' || gradesLoading || isChallengeLocked) return;
+    const trimmed = currentCode.trim();
+    if (trimmed.length < 8) {
+      setDiagnostics([
+        {
+          code: 'EMPTY_CODE',
+          message: 'Paste or write your Python or C solution before submitting.',
+          line: null,
+          blocking: true,
+        },
+      ]);
+      return;
+    }
+    if (isAdmin) {
+      void handleSubmitAndRun();
+      return;
+    }
+    setConfirmingSubmit(true);
+  };
+
   const handleSubmitAndRun = async () => {
-    if (!user || route === 'admin') return;
+    if (!user || route === 'admin' || gradesLoading || isChallengeLocked) return;
+    setConfirmingSubmit(false);
     const trimmed = currentCode.trim();
     if (trimmed.length < 8) {
       setDiagnostics([
@@ -252,7 +297,7 @@ export default function App() {
     try {
       const res = await fetch('/api/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           problem: problemId,
           code: currentCode,
@@ -308,9 +353,15 @@ export default function App() {
 
       setGradeReport(report);
 
-      // Persist grade automatically to Firestore
+      // Do not consume a student's one-time submission on provider outages or ungraded rejections.
+      if (!isAdmin && report.status === 'UNGRADED') {
+        setSaveMessage('Not submitted — fix the issue above and try again.');
+        return;
+      }
+
+      // Persist grade automatically on the server (enforced one-time per challenge for students)
       try {
-        const subId = await saveSubmission(user, {
+        const subId = await saveSubmission({
           problem: problemId,
           language: resolvedLang,
           analysisStatus: data.analysis_status,
@@ -336,20 +387,20 @@ export default function App() {
             code: currentCode,
             priorStudentCodes: priorCodes,
           });
-          await saveAuthenticityReport(user, subId, problemId, resolvedLang, authOut);
+          await saveAuthenticityReport(subId, authOut);
         } catch {
           // Authenticity report failure never blocks grading or student workflow
         }
 
-        setSaveMessage('Grade saved.');
-        const [own, ownReps] = await Promise.all([
-          fetchStudentSubmissions(user.uid),
-          fetchStudentAuthenticityReports(user.uid),
-        ]);
-        setMyGrades(own);
-        setMyReports(ownReps);
-      } catch {
-        setSaveMessage('Run completed, but saving grade to database failed.');
+        setSaveMessage(isAdmin ? 'Grade saved.' : 'One-time submission saved.');
+        await loadUserRecords();
+      } catch (err) {
+        if (err instanceof AlreadySubmittedError) {
+          setSaveMessage('You have already used your one-time submission for this challenge.');
+          await loadUserRecords();
+        } else {
+          setSaveMessage('Run completed, but saving grade failed.');
+        }
       }
     } catch {
       setAnalysisStatus('AI_PROVIDER_ERROR');
@@ -382,22 +433,15 @@ export default function App() {
     [diagnostics]
   );
 
-  // Loading auth readiness gate
-  if (!authReady) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#12151b] text-[#9aa5b8]">
-        <Loader2 className="h-5 w-5 animate-spin" />
-      </div>
-    );
-  }
-
-  // Google Sign-In Gate
+  // Local Email/Password Sign-In Gate
   if (!user) {
     return (
       <SignInScreen
-        onSignIn={handleSignIn}
-        isSigningIn={isSigningIn}
+        onLogin={handleLogin}
+        onRegister={handleRegister}
+        isSubmitting={isSigningIn}
         error={authError}
+        onClearError={() => setAuthError(null)}
       />
     );
   }
@@ -489,7 +533,7 @@ export default function App() {
       </div>
 
       {route === 'admin' && isAdmin ? (
-        <AdminDashboard />
+        <AdminDashboard adminEmail={user.email} />
       ) : (
         <main className="mx-auto max-w-[1440px] px-6 py-6">
           <div className="mb-5">
@@ -780,29 +824,82 @@ export default function App() {
                   activeLine={activeEvent?.source_line ?? null}
                   diagnosticLines={diagnosticLines}
                   language={detectedLang || 'python'}
+                  readOnly={isChallengeLocked}
                   placeholder="Write or paste your Python or C semaphore solution here..."
                 />
 
-                <div className="flex items-center justify-between gap-3">
-                  <button
-                    type="button"
-                    onClick={() => void handleSubmitAndRun()}
-                    disabled={isSubmitting || currentCode.trim().length === 0}
-                    className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#e5a93b] px-4 py-2.5 text-xs font-semibold text-[#18130a] hover:bg-[#f0b951] disabled:opacity-50 transition-colors cursor-pointer"
-                  >
-                    {isSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    {isSubmitting ? 'Analyzing & Running…' : 'Submit & Run'}
-                  </button>
-                  {currentCode.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => handleCodeChange('')}
-                      className="text-xs text-[#8d98ac] hover:text-[#e8ecf2] cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
+                {isChallengeLocked && existingSubmissionForProblem ? (
+                  <div className="space-y-2 rounded-md border border-[#2f3748] bg-[#12161f] p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-[#e5a93b]">
+                        <Lock className="h-3.5 w-3.5" />
+                        One-time submission recorded
+                      </span>
+                      <span className="font-mono font-semibold text-[#e8ecf2]">
+                        {existingSubmissionForProblem.letterGrade}
+                        {existingSubmissionForProblem.numericScore !== null
+                          ? ` (${existingSubmissionForProblem.numericScore}/100)`
+                          : ''}
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[#9aa5b8]">
+                      Your solution for this challenge is locked and saved. Only your instructor can reset this submission if a retake is allowed.
+                    </p>
+                  </div>
+                ) : confirmingSubmit ? (
+                  <div className="space-y-2.5 rounded-md border border-[#5b441d] bg-[#211a10] p-3 text-xs">
+                    <p className="leading-relaxed text-[#f2c46d]">
+                      You only get one graded submission for this challenge. Once graded, your code and score are locked.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleSubmitAndRun()}
+                        disabled={isSubmitting}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-[#e5a93b] px-3.5 py-2 text-xs font-semibold text-[#18130a] hover:bg-[#f0b951] disabled:opacity-50 cursor-pointer"
+                      >
+                        {isSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        Confirm & Submit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingSubmit(false)}
+                        disabled={isSubmitting}
+                        className="rounded-md border border-[#3a4253] px-3 py-2 text-xs font-medium text-[#d5dce8] hover:bg-[#1f2532] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={handleRequestSubmit}
+                        disabled={isSubmitting || gradesLoading || currentCode.trim().length === 0}
+                        className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#e5a93b] px-4 py-2.5 text-xs font-semibold text-[#18130a] hover:bg-[#f0b951] disabled:opacity-50 transition-colors cursor-pointer"
+                      >
+                        {isSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        {isSubmitting ? 'Analyzing & Running…' : 'Submit & Run'}
+                      </button>
+                      {currentCode.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleCodeChange('')}
+                          className="text-xs text-[#8d98ac] hover:text-[#e8ecf2] cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    {!isAdmin && (
+                      <p className="text-[11px] text-[#7e899c]">
+                        One graded submission allowed per challenge.
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Diagnostics panel */}

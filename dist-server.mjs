@@ -1,7 +1,7 @@
 // server.ts
 import "dotenv/config";
 import express from "express";
-import path from "path";
+import path2 from "path";
 import { GoogleGenAI } from "@google/genai";
 
 // shared/ir.ts
@@ -489,6 +489,430 @@ function validateIR(candidate) {
   };
 }
 
+// server/localAuthStore.ts
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+var ADMIN_EMAIL = "touillokman14@gmail.com";
+var SESSION_TTL_MS = 24 * 60 * 60 * 1e3;
+var MAX_STORE_USERS = 2e3;
+var MAX_STORE_SUBMISSIONS = 1e4;
+var VALID_PROBLEMS2 = /* @__PURE__ */ new Set([
+  "dining_philosophers",
+  "sleeping_barber",
+  "readers_writers"
+]);
+var VALID_STATUSES = /* @__PURE__ */ new Set([
+  "ANALYSIS_COMPLETED",
+  "UNSUPPORTED_CODE",
+  "AMBIGUOUS_CONTROL_FLOW",
+  "MISSING_SYNCHRONIZATION_DETAILS",
+  "IR_SCHEMA_INVALID",
+  "IR_SEMANTIC_INVALID",
+  "AI_PROVIDER_ERROR"
+]);
+var VALID_GRADES = /* @__PURE__ */ new Set([
+  "A+",
+  "A",
+  "A-",
+  "B+",
+  "B",
+  "B-",
+  "C+",
+  "C",
+  "C-",
+  "D",
+  "F",
+  "\u2014"
+]);
+var VALID_REVIEW_STATUSES = /* @__PURE__ */ new Set([
+  "pending",
+  "under_review",
+  "needs_student_explanation",
+  "dismissed",
+  "resolved"
+]);
+var SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
+var BUNDLED_STORE_PATH = path.resolve(process.cwd(), "data.json");
+var RUNTIME_DIR = process.env.VERCEL ? "/tmp" : process.cwd();
+var STORE_PATH = path.resolve(RUNTIME_DIR, "data.json");
+if (!BUNDLED_STORE_PATH.startsWith(process.cwd() + path.sep)) {
+  throw new Error("Invalid bundled store path.");
+}
+if (!STORE_PATH.startsWith(RUNTIME_DIR + path.sep)) {
+  throw new Error("Invalid runtime store path.");
+}
+var cachedStore = null;
+function createEmptyStore() {
+  return {
+    users: [],
+    submissions: [],
+    authenticityReports: {}
+  };
+}
+function loadStore() {
+  if (cachedStore) return cachedStore;
+  const candidates = STORE_PATH === BUNDLED_STORE_PATH ? [BUNDLED_STORE_PATH] : [STORE_PATH, BUNDLED_STORE_PATH];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const raw = fs.readFileSync(candidate, "utf8");
+        const parsed = JSON.parse(raw);
+        cachedStore = {
+          users: Array.isArray(parsed.users) ? parsed.users : [],
+          submissions: Array.isArray(parsed.submissions) ? parsed.submissions : [],
+          authenticityReports: parsed.authenticityReports && typeof parsed.authenticityReports === "object" ? parsed.authenticityReports : {}
+        };
+        return cachedStore;
+      }
+    } catch {
+    }
+  }
+  cachedStore = createEmptyStore();
+  return cachedStore;
+}
+function warmStore() {
+  loadStore();
+}
+function persistStore(store) {
+  cachedStore = store;
+  try {
+    fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+    const tmpPath = path.resolve(RUNTIME_DIR, `.data-${process.pid}-${Date.now()}.tmp`);
+    if (!tmpPath.startsWith(RUNTIME_DIR + path.sep)) return;
+    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { encoding: "utf8", mode: 384 });
+    fs.renameSync(tmpPath, STORE_PATH);
+  } catch {
+  }
+}
+function safeTrunc(value, max, fallback = "") {
+  const s = typeof value === "string" ? value.trim() : fallback;
+  return s.length > max ? s.slice(0, max) : s;
+}
+function normalizeEmail(email) {
+  return email.trim().toLowerCase();
+}
+function isValidEmail(email) {
+  if (email.length < 3 || email.length > 254) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+function verifyPasswordHash(password, storedHash) {
+  const parts = storedHash.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const keyBuf = Buffer.from(keyHex, "hex");
+    const derived = crypto.scryptSync(password, salt, keyBuf.length);
+    if (keyBuf.length !== derived.length) return false;
+    return crypto.timingSafeEqual(keyBuf, derived);
+  } catch {
+    return false;
+  }
+}
+function timingSafeStringMatch(a, b) {
+  const digestA = crypto.createHash("sha256").update(a).digest();
+  const digestB = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+function toPublicUser(u) {
+  return {
+    uid: u.uid,
+    email: u.email,
+    displayName: u.displayName,
+    role: u.role,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt
+  };
+}
+function getEnvAdminPassword() {
+  const val = process.env.ADMIN_PASSWORD;
+  return typeof val === "string" && val.length > 0 ? val : "";
+}
+function signSessionToken(user) {
+  const payload = {
+    uid: user.uid,
+    email: user.email,
+    displayName: user.displayName,
+    role: user.role,
+    exp: Date.now() + SESSION_TTL_MS
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(encoded).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+function verifySessionToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(encoded).digest("base64url");
+  try {
+    const a = Buffer.from(sig, "utf8");
+    const b = Buffer.from(expectedSig, "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (!payload || typeof payload.uid !== "string" || typeof payload.email !== "string" || payload.role !== "student" && payload.role !== "admin" || typeof payload.exp !== "number" || payload.exp <= Date.now()) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+function registerStudent(emailRaw, displayNameRaw, password) {
+  const email = normalizeEmail(emailRaw || "");
+  if (!isValidEmail(email)) {
+    throw new Error("INVALID_EMAIL");
+  }
+  if (email === ADMIN_EMAIL) {
+    throw new Error("EMAIL_RESERVED");
+  }
+  if (typeof password !== "string" || password.length < 8 || password.length > 128) {
+    throw new Error("INVALID_PASSWORD");
+  }
+  const displayName = safeTrunc(displayNameRaw, 120, "") || email.split("@")[0];
+  const store = loadStore();
+  if (store.users.length >= MAX_STORE_USERS) {
+    throw new Error("USER_LIMIT_REACHED");
+  }
+  if (store.users.some((u) => normalizeEmail(u.email) === email)) {
+    throw new Error("EMAIL_EXISTS");
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const uid = `usr_${crypto.randomBytes(8).toString("hex")}`;
+  const created = {
+    uid,
+    email,
+    displayName,
+    role: "student",
+    passwordHash: hashPassword(password),
+    createdAt: now,
+    updatedAt: now
+  };
+  store.users.push(created);
+  persistStore(store);
+  const pub = toPublicUser(created);
+  return { user: pub, token: signSessionToken(pub) };
+}
+function authenticateUser(emailRaw, password) {
+  const email = normalizeEmail(emailRaw || "");
+  if (!email || typeof password !== "string" || password.length === 0 || password.length > 128) {
+    return null;
+  }
+  const store = loadStore();
+  const envAdminPass = getEnvAdminPassword();
+  if (email === ADMIN_EMAIL && envAdminPass.length > 0) {
+    if (!timingSafeStringMatch(password, envAdminPass)) return null;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    let existing = store.users.find((u) => normalizeEmail(u.email) === ADMIN_EMAIL);
+    if (!existing) {
+      existing = {
+        uid: "admin_primary",
+        email: ADMIN_EMAIL,
+        displayName: "Instructor",
+        role: "admin",
+        passwordHash: "",
+        createdAt: now,
+        updatedAt: now
+      };
+      store.users.push(existing);
+    } else {
+      existing.role = "admin";
+      existing.updatedAt = now;
+    }
+    persistStore(store);
+    const pub2 = toPublicUser(existing);
+    return { user: pub2, token: signSessionToken(pub2) };
+  }
+  const found = store.users.find((u) => normalizeEmail(u.email) === email);
+  if (!found || !found.passwordHash) return null;
+  if (!verifyPasswordHash(password, found.passwordHash)) return null;
+  found.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  persistStore(store);
+  const pub = toPublicUser(found);
+  return { user: pub, token: signSessionToken(pub) };
+}
+function getPublicUserById(uid) {
+  const store = loadStore();
+  const found = store.users.find((u) => u.uid === uid);
+  return found ? toPublicUser(found) : null;
+}
+function buildStudentSubmissionId(uid, problem) {
+  return `${uid}_${problem}`;
+}
+function createSubmissionRecord(caller, input) {
+  if (!VALID_PROBLEMS2.has(input.problem)) {
+    throw new Error("INVALID_SUBMISSION");
+  }
+  const problem = input.problem;
+  const language = input.language === "c" ? "c" : "python";
+  const analysisStatus = VALID_STATUSES.has(input.analysisStatus) ? input.analysisStatus : "ANALYSIS_COMPLETED";
+  const letterGrade = VALID_GRADES.has(input.letterGrade) ? input.letterGrade : "\u2014";
+  const code = typeof input.code === "string" ? input.code.slice(0, 16e3) : "";
+  if (code.trim().length < 1) {
+    throw new Error("INVALID_SUBMISSION");
+  }
+  const store = loadStore();
+  if (store.submissions.length >= MAX_STORE_SUBMISSIONS) {
+    throw new Error("STORE_LIMIT_REACHED");
+  }
+  const isAdmin = caller.role === "admin";
+  const id = isAdmin ? `sub_${Date.now()}_${crypto.randomBytes(3).toString("hex")}` : buildStudentSubmissionId(caller.uid, problem);
+  if (!isAdmin) {
+    const alreadyExists = store.submissions.some(
+      (s) => s.id === id || s.ownerId === caller.uid && s.problem === problem
+    );
+    if (alreadyExists) {
+      throw new Error("ALREADY_SUBMITTED");
+    }
+  }
+  const numericScore = input.numericScore === null || input.numericScore === void 0 || !Number.isFinite(input.numericScore) ? null : Math.max(0, Math.min(100, Math.round(input.numericScore)));
+  const record = {
+    id,
+    ownerId: caller.uid,
+    studentName: safeTrunc(caller.displayName || caller.email.split("@")[0], 120, "Student"),
+    studentEmail: safeTrunc(caller.email, 254, ""),
+    problem,
+    language,
+    analysisStatus,
+    letterGrade,
+    numericScore,
+    deadlocked: Boolean(input.deadlocked),
+    violationCount: Math.max(0, Math.min(1e4, Math.trunc(Number(input.violationCount) || 0))),
+    strategySummary: safeTrunc(input.strategySummary, 600, ""),
+    code,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.submissions.unshift(record);
+  persistStore(store);
+  return record;
+}
+function listSubmissionsForUser(uid) {
+  const store = loadStore();
+  return store.submissions.filter((s) => s.ownerId === uid).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+function listAllUsersAdmin() {
+  const store = loadStore();
+  return store.users.map(toPublicUser).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+}
+function listAllSubmissionsAdmin() {
+  const store = loadStore();
+  return [...store.submissions].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+function listAllAuthenticityReportsAdmin() {
+  const store = loadStore();
+  return { ...store.authenticityReports };
+}
+function deleteSubmissionByAdmin(submissionId) {
+  const store = loadStore();
+  const prevLen = store.submissions.length;
+  store.submissions = store.submissions.filter((s) => s.id !== submissionId);
+  if (store.submissions.length === prevLen) return false;
+  delete store.authenticityReports[submissionId];
+  persistStore(store);
+  return true;
+}
+function saveInitialAuthenticityReport(caller, submissionId, input) {
+  const store = loadStore();
+  const sub = store.submissions.find((s) => s.id === submissionId);
+  if (!sub) {
+    throw new Error("SUBMISSION_NOT_FOUND");
+  }
+  if (caller.role !== "admin" && sub.ownerId !== caller.uid) {
+    throw new Error("FORBIDDEN");
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const sanitizedSignals = (Array.isArray(input.signals) ? input.signals : []).slice(0, 30);
+  const sanitizedMatches = (Array.isArray(input.similarityMatches) ? input.similarityMatches : []).slice(0, 10);
+  const report = {
+    submissionId: sub.id,
+    ownerId: sub.ownerId,
+    problem: sub.problem,
+    language: sub.language,
+    detectorVersion: safeTrunc(input.detectorVersion, 32, "0.1.0"),
+    reviewStatus: "pending",
+    signals: sanitizedSignals,
+    similarityMatches: sanitizedMatches,
+    instructorNotes: "",
+    studentResponse: "",
+    auditTrail: Array.isArray(input.auditTrail) && input.auditTrail.length > 0 ? input.auditTrail.slice(-40) : [
+      {
+        at: now,
+        actor: "deterministic-analyzer",
+        action: "report_created",
+        detail: `Detector v${safeTrunc(input.detectorVersion, 32, "0.1.0")} recorded ${sanitizedSignals.length} signal(s).`
+      }
+    ],
+    createdAt: now,
+    updatedAt: now
+  };
+  store.authenticityReports[sub.id] = report;
+  persistStore(store);
+  return report;
+}
+function listAuthenticityReportsForUser(uid) {
+  const store = loadStore();
+  const out = {};
+  for (const [id, rep] of Object.entries(store.authenticityReports)) {
+    if (rep.ownerId === uid) out[id] = rep;
+  }
+  return out;
+}
+function updateAuthenticityReportAdmin(submissionId, input) {
+  const store = loadStore();
+  const existing = store.authenticityReports[submissionId];
+  if (!existing) {
+    throw new Error("REPORT_NOT_FOUND");
+  }
+  const nextStatus = VALID_REVIEW_STATUSES.has(input.reviewStatus) ? input.reviewStatus : existing.reviewStatus;
+  const updated = {
+    ...existing,
+    reviewStatus: nextStatus,
+    signals: (Array.isArray(input.signals) ? input.signals : existing.signals).slice(0, 30),
+    similarityMatches: Array.isArray(input.similarityMatches) ? input.similarityMatches.slice(0, 10) : existing.similarityMatches,
+    instructorNotes: safeTrunc(input.instructorNotes, 2e3, ""),
+    auditTrail: (Array.isArray(input.auditTrail) ? input.auditTrail : existing.auditTrail).slice(-40),
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  if (typeof input.aiExplanation === "string") {
+    updated.aiExplanation = safeTrunc(input.aiExplanation, 1600, "");
+  }
+  if (Array.isArray(input.aiQuestions)) {
+    updated.aiQuestions = input.aiQuestions.slice(0, 6).map((q) => safeTrunc(q, 280, ""));
+  }
+  if (typeof input.aiUncertainty === "string") {
+    updated.aiUncertainty = safeTrunc(input.aiUncertainty, 800, "");
+  }
+  store.authenticityReports[submissionId] = updated;
+  persistStore(store);
+  return updated;
+}
+function updateAuthenticityStudentResponse(caller, submissionId, responseText) {
+  const store = loadStore();
+  const existing = store.authenticityReports[submissionId];
+  if (!existing) {
+    throw new Error("REPORT_NOT_FOUND");
+  }
+  if (existing.ownerId !== caller.uid) {
+    throw new Error("FORBIDDEN");
+  }
+  const updated = {
+    ...existing,
+    studentResponse: safeTrunc(responseText, 1500, ""),
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.authenticityReports[submissionId] = updated;
+  persistStore(store);
+  return updated;
+}
+
 // server.ts
 var PORT = 3e3;
 var MODEL_NAME = "gemini-helium";
@@ -524,6 +948,53 @@ function getClientIp(req) {
   }
   return req.socket.remoteAddress || "local";
 }
+var authBuckets = /* @__PURE__ */ new Map();
+function checkAuthRateLimit(ip) {
+  const now = Date.now();
+  if (authBuckets.size > 500) {
+    for (const [k, v] of authBuckets.entries()) {
+      if (v.resetAt <= now) authBuckets.delete(k);
+    }
+  }
+  const bucket = authBuckets.get(ip);
+  if (!bucket || bucket.resetAt <= now) {
+    authBuckets.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return true;
+  }
+  if (bucket.count >= 15) return false;
+  bucket.count += 1;
+  return true;
+}
+function extractBearerToken(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== "string" || !header.startsWith("Bearer ")) return null;
+  const token = header.slice("Bearer ".length).trim();
+  return token.length > 0 ? token : null;
+}
+function requireAuth(req, res, next) {
+  const token = extractBearerToken(req);
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: "Authentication required. Please sign in." });
+    return;
+  }
+  req.authUser = payload;
+  next();
+}
+function requireAdmin(req, res, next) {
+  const token = extractBearerToken(req);
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: "Authentication required. Please sign in." });
+    return;
+  }
+  if (payload.role !== "admin") {
+    res.status(403).json({ error: "Admin access required." });
+    return;
+  }
+  req.authUser = payload;
+  next();
+}
 function getGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") return null;
@@ -532,7 +1003,7 @@ function getGeminiClient() {
     httpOptions: { headers: { "User-Agent": "aistudio-build" } }
   });
 }
-var VALID_PROBLEMS2 = /* @__PURE__ */ new Set([
+var VALID_PROBLEMS3 = /* @__PURE__ */ new Set([
   "dining_philosophers",
   "sleeping_barber",
   "readers_writers"
@@ -732,7 +1203,223 @@ app.get("/api/health", (_req, res) => {
     schema_version: SCHEMA_VERSION
   });
 });
-app.post("/api/analyze", async (req, res) => {
+app.get("/api/keepalive", (_req, res) => {
+  warmStore();
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    ok: true,
+    warm: true,
+    ts: (/* @__PURE__ */ new Date()).toISOString()
+  });
+});
+app.get("/api/auth/status", (_req, res) => {
+  res.json({
+    adminEmail: ADMIN_EMAIL
+  });
+});
+app.post("/api/auth/register", (req, res) => {
+  const ip = getClientIp(req);
+  if (!checkAuthRateLimit(ip)) {
+    res.status(429).json({ error: "Too many requests. Please wait a moment." });
+    return;
+  }
+  const body = req.body;
+  const email = typeof body?.email === "string" ? body.email : "";
+  const displayName = typeof body?.displayName === "string" ? body.displayName : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+  try {
+    const result = registerStudent(email, displayName, password);
+    res.status(201).json(result);
+  } catch (err) {
+    const code = err instanceof Error ? err.message : "";
+    if (code === "INVALID_EMAIL") {
+      res.status(400).json({ error: "Please enter a valid email address." });
+      return;
+    }
+    if (code === "EMAIL_RESERVED") {
+      res.status(403).json({ error: "This email is reserved for the instructor account." });
+      return;
+    }
+    if (code === "INVALID_PASSWORD") {
+      res.status(400).json({ error: "Password must be at least 8 characters." });
+      return;
+    }
+    if (code === "EMAIL_EXISTS") {
+      res.status(409).json({ error: "An account with this email already exists." });
+      return;
+    }
+    res.status(400).json({ error: "Could not create account." });
+  }
+});
+app.post("/api/auth/login", (req, res) => {
+  const ip = getClientIp(req);
+  if (!checkAuthRateLimit(ip)) {
+    res.status(429).json({ error: "Too many sign-in attempts. Please wait a moment." });
+    return;
+  }
+  const body = req.body;
+  const email = typeof body?.email === "string" ? body.email : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+  const result = authenticateUser(email, password);
+  if (!result) {
+    res.status(401).json({ error: "Invalid email or password." });
+    return;
+  }
+  res.json(result);
+});
+app.post("/api/auth/logout", (_req, res) => {
+  res.json({ ok: true });
+});
+app.get("/api/auth/me", requireAuth, (req, res) => {
+  const user = req.authUser;
+  const live = getPublicUserById(user.uid);
+  res.json({
+    user: live || {
+      uid: user.uid,
+      email: user.email,
+      displayName: user.displayName,
+      role: user.role,
+      createdAt: "",
+      updatedAt: ""
+    }
+  });
+});
+app.get("/api/submissions/mine", requireAuth, (req, res) => {
+  const submissions = listSubmissionsForUser(req.authUser.uid);
+  res.json({ submissions });
+});
+app.post("/api/submissions", requireAuth, (req, res) => {
+  const body = req.body;
+  try {
+    const submission = createSubmissionRecord(req.authUser, {
+      problem: String(body?.problem ?? ""),
+      language: String(body?.language ?? "python"),
+      analysisStatus: String(body?.analysisStatus ?? "ANALYSIS_COMPLETED"),
+      letterGrade: String(body?.letterGrade ?? "\u2014"),
+      numericScore: body?.numericScore === null || body?.numericScore === void 0 ? null : Number(body.numericScore),
+      deadlocked: Boolean(body?.deadlocked),
+      violationCount: Number(body?.violationCount ?? 0),
+      strategySummary: String(body?.strategySummary ?? ""),
+      code: String(body?.code ?? "")
+    });
+    res.status(201).json({ submission });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : "";
+    if (code === "ALREADY_SUBMITTED") {
+      res.status(409).json({
+        error: "You have already used your one-time submission for this challenge.",
+        code: "ALREADY_SUBMITTED"
+      });
+      return;
+    }
+    res.status(400).json({ error: "Could not save submission." });
+  }
+});
+app.get("/api/authenticity/mine", requireAuth, (req, res) => {
+  const reports = listAuthenticityReportsForUser(req.authUser.uid);
+  res.json({ reports });
+});
+app.post("/api/authenticity", requireAuth, (req, res) => {
+  const body = req.body;
+  const submissionId = typeof body?.submissionId === "string" ? body.submissionId : "";
+  if (!submissionId) {
+    res.status(400).json({ error: "submissionId is required." });
+    return;
+  }
+  try {
+    const report = saveInitialAuthenticityReport(req.authUser, submissionId, {
+      detectorVersion: String(body?.detectorVersion ?? "0.1.0"),
+      signals: Array.isArray(body?.signals) ? body.signals : [],
+      similarityMatches: Array.isArray(body?.similarityMatches) ? body.similarityMatches : [],
+      auditTrail: Array.isArray(body?.auditTrail) ? body.auditTrail : void 0
+    });
+    res.status(201).json({ report });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : "";
+    if (code === "FORBIDDEN") {
+      res.status(403).json({ error: "Not allowed to modify this report." });
+      return;
+    }
+    if (code === "SUBMISSION_NOT_FOUND") {
+      res.status(404).json({ error: "Submission not found." });
+      return;
+    }
+    res.status(400).json({ error: "Could not save authenticity report." });
+  }
+});
+app.patch("/api/authenticity/:submissionId/response", requireAuth, (req, res) => {
+  const submissionId = String(req.params.submissionId || "");
+  const body = req.body;
+  const text = typeof body?.studentResponse === "string" ? body.studentResponse : "";
+  try {
+    const report = updateAuthenticityStudentResponse(req.authUser, submissionId, text);
+    res.json({ report });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : "";
+    if (code === "FORBIDDEN") {
+      res.status(403).json({ error: "Not allowed to update this report." });
+      return;
+    }
+    if (code === "REPORT_NOT_FOUND") {
+      res.status(404).json({ error: "Report not found." });
+      return;
+    }
+    res.status(400).json({ error: "Could not save response." });
+  }
+});
+app.get("/api/admin/overview", requireAdmin, (_req, res) => {
+  res.json({
+    submissions: listAllSubmissionsAdmin(),
+    users: listAllUsersAdmin(),
+    reports: listAllAuthenticityReportsAdmin()
+  });
+});
+app.get("/api/admin/export", requireAdmin, (_req, res) => {
+  const payload = {
+    exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    users: listAllUsersAdmin(),
+    submissions: listAllSubmissionsAdmin(),
+    authenticityReports: listAllAuthenticityReportsAdmin()
+  };
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Disposition", 'attachment; filename="semaphore-quest-backup.json"');
+  res.setHeader("Cache-Control", "no-store");
+  res.send(JSON.stringify(payload, null, 2));
+});
+app.delete("/api/admin/submissions/:submissionId", requireAdmin, (req, res) => {
+  const submissionId = String(req.params.submissionId || "");
+  const deleted = deleteSubmissionByAdmin(submissionId);
+  if (!deleted) {
+    res.status(404).json({ error: "Submission not found." });
+    return;
+  }
+  res.json({ ok: true });
+});
+app.patch("/api/admin/authenticity/:submissionId", requireAdmin, (req, res) => {
+  const submissionId = String(req.params.submissionId || "");
+  const body = req.body;
+  try {
+    const report = updateAuthenticityReportAdmin(submissionId, {
+      reviewStatus: body?.reviewStatus || "pending",
+      signals: Array.isArray(body?.signals) ? body.signals : [],
+      similarityMatches: Array.isArray(body?.similarityMatches) ? body.similarityMatches : void 0,
+      instructorNotes: String(body?.instructorNotes ?? ""),
+      auditTrail: Array.isArray(body?.auditTrail) ? body.auditTrail : [],
+      aiExplanation: typeof body?.aiExplanation === "string" ? body.aiExplanation : void 0,
+      aiQuestions: Array.isArray(body?.aiQuestions) ? body.aiQuestions : void 0,
+      aiUncertainty: typeof body?.aiUncertainty === "string" ? body.aiUncertainty : void 0
+    });
+    res.json({ report });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : "";
+    if (code === "REPORT_NOT_FOUND") {
+      res.status(404).json({ error: "Report not found." });
+      return;
+    }
+    res.status(400).json({ error: "Could not update authenticity report." });
+  }
+});
+app.post("/api/analyze", requireAuth, async (req, res) => {
   const ip = getClientIp(req);
   if (!checkRateLimit(ip)) {
     res.status(429).json({
@@ -759,7 +1446,7 @@ app.post("/api/analyze", async (req, res) => {
   const code = typeof body?.code === "string" ? body.code : "";
   const autoDetected = detectLanguage(code);
   const language = autoDetected === "c" ? "c" : "python";
-  if (!VALID_PROBLEMS2.has(problem)) {
+  if (!VALID_PROBLEMS3.has(problem)) {
     res.status(400).json({
       analysis_status: "IR_SCHEMA_INVALID",
       model: MODEL_NAME,
@@ -973,7 +1660,7 @@ Previous attempt failed JSON validation (${lastErrorMessage}). Return strictly v
     static_notes: staticResult.static_notes
   });
 });
-app.post("/api/explain", async (req, res) => {
+app.post("/api/explain", requireAuth, async (req, res) => {
   const ip = getClientIp(req);
   if (!checkRateLimit(ip)) {
     res.status(429).json({ error: "Rate limit reached. Please wait a moment." });
@@ -987,7 +1674,7 @@ app.post("/api/explain", async (req, res) => {
     return;
   }
   const body = req.body;
-  if (!body || !VALID_PROBLEMS2.has(body.problem)) {
+  if (!body || !VALID_PROBLEMS3.has(body.problem)) {
     res.status(400).json({ error: "Invalid explanation request." });
     return;
   }
@@ -1035,7 +1722,7 @@ var AUTH_EXPLAIN_SCHEMA = {
   },
   required: ["summary", "suggested_questions", "uncertainty_notes"]
 };
-app.post("/api/authenticity/explain", async (req, res) => {
+app.post("/api/authenticity/explain", requireAdmin, async (req, res) => {
   const ip = getClientIp(req);
   if (!checkRateLimit(ip)) {
     res.status(429).json({ error: "Rate limit reached. Please wait a moment." });
@@ -1123,10 +1810,10 @@ async function start() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), "dist");
+    const distDir = path2.resolve(process.cwd(), "dist");
     app.use(express.static(distDir));
     app.get("*", (_req, res) => {
-      res.sendFile(path.join(distDir, "index.html"));
+      res.sendFile(path2.join(distDir, "index.html"));
     });
   }
   app.listen(PORT, "0.0.0.0", () => {

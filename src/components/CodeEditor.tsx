@@ -32,7 +32,7 @@ export function CodeEditor({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Tab') {
+    if (e.key === 'Tab' && !readOnly) {
       e.preventDefault();
       const target = e.currentTarget;
       const start = target.selectionStart;

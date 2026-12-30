@@ -256,7 +256,7 @@
     },
     "/submissions/{submissionId}": {
       "schema": { "$ref": "#/entities/Submission" },
-      "description": "Submitted student solutions, deterministic grades, and outcomes."
+      "description": "Submitted student solutions, deterministic grades, and outcomes (one submission per student per challenge via {uid}_{problem} doc ID)."
     },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },

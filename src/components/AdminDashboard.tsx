@@ -11,10 +11,9 @@ import {
   StoredSubmission,
   StoredUserRecord,
   deleteSubmissionAdmin,
-  fetchAllAuthenticityReportsAdmin,
-  fetchAllSubmissionsAdmin,
-  fetchAllUsersAdmin,
-} from '../lib/firebase.ts';
+  fetchAdminBackupJson,
+  fetchAdminOverview,
+} from '../lib/clientAuth.ts';
 import type { AuthenticityReportData } from '../../shared/authenticity.ts';
 import { AuthenticityReportPanel } from './AuthenticityReportPanel.tsx';
 import { PROBLEMS } from '../../shared/ir.ts';
@@ -33,7 +32,11 @@ function problemTitle(id: string): string {
   return PROBLEMS.find((p) => p.id === id)?.title ?? id;
 }
 
-export function AdminDashboard() {
+interface AdminDashboardProps {
+  adminEmail: string;
+}
+
+export function AdminDashboard({ adminEmail }: AdminDashboardProps) {
   const [subTab, setSubTab] = useState<'grades' | 'users'>('grades');
   const [submissions, setSubmissions] = useState<StoredSubmission[]>([]);
   const [users, setUsers] = useState<StoredUserRecord[]>([]);
@@ -53,16 +56,12 @@ export function AdminDashboard() {
     setLoading(true);
     setError(null);
     try {
-      const [subs, usr, reps] = await Promise.all([
-        fetchAllSubmissionsAdmin(),
-        fetchAllUsersAdmin(),
-        fetchAllAuthenticityReportsAdmin(),
-      ]);
-      setSubmissions(subs);
-      setUsers(usr);
-      setReports(reps);
+      const overview = await fetchAdminOverview();
+      setSubmissions(overview.submissions);
+      setUsers(overview.users);
+      setReports(overview.reports);
     } catch {
-      setError('Could not load database records. Ensure you are signed in with the verified admin account.');
+      setError('Could not load database records. Ensure you are signed in with the admin account.');
     } finally {
       setLoading(false);
     }
@@ -112,6 +111,11 @@ export function AdminDashboard() {
     try {
       await deleteSubmissionAdmin(id);
       setSubmissions((prev) => prev.filter((s) => s.id !== id));
+      setReports((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       if (selectedSub?.id === id) setSelectedSub(null);
     } catch {
       setError('Failed to delete submission record.');
@@ -120,7 +124,26 @@ export function AdminDashboard() {
     }
   };
 
-  const handleExportCsv = () => {
+  const [exportingBackup, setExportingBackup] = useState(false);
+
+  const downloadBlob = (content: string, mime: string, filename: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Prevent CSV formula injection in spreadsheet apps
+  const csvCell = (v: unknown): string => {
+    const raw = String(v ?? '');
+    const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+
+  const handleExportGradesCsv = () => {
     const header = [
       'Student Name',
       'Student Email',
@@ -131,11 +154,13 @@ export function AdminDashboard() {
       'Score',
       'Deadlocked',
       'Violations',
+      'Signals',
+      'Review Status',
       'Submitted At',
     ];
-    const escape = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const rows = filteredSubmissions.map((s) =>
-      [
+    const rows = filteredSubmissions.map((s) => {
+      const rep = reports[s.id];
+      return [
         s.studentName,
         s.studentEmail,
         problemTitle(s.problem),
@@ -145,19 +170,69 @@ export function AdminDashboard() {
         s.numericScore ?? '',
         s.deadlocked ? 'Yes' : 'No',
         s.violationCount,
+        rep?.signals.length ?? 0,
+        rep?.reviewStatus ?? 'pending',
         s.createdAt?.toISOString() ?? '',
       ]
-        .map(escape)
-        .join(',')
+        .map(csvCell)
+        .join(',');
+    });
+    downloadBlob(
+      [header.map(csvCell).join(','), ...rows].join('\n'),
+      'text/csv;charset=utf-8;',
+      'semaphore-quest-grades.csv'
     );
-    const csv = [header.join(','), ...rows].join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'semaphore-quest-grades.csv';
-    link.click();
-    URL.revokeObjectURL(url);
+  };
+
+  const handleExportStudentsCsv = () => {
+    const header = [
+      'Name',
+      'Email',
+      'Role',
+      'User ID',
+      'Submissions',
+      'Average Score',
+      'Created At',
+      'Last Active',
+    ];
+    const rows = users.map((u) => {
+      const userSubs = submissions.filter((s) => s.ownerId === u.uid);
+      const scored = userSubs.filter((s) => typeof s.numericScore === 'number');
+      const avg =
+        scored.length > 0
+          ? Math.round(scored.reduce((sum, s) => sum + (s.numericScore ?? 0), 0) / scored.length)
+          : '';
+      return [
+        u.displayName,
+        u.email,
+        u.role,
+        u.uid,
+        userSubs.length,
+        avg,
+        u.createdAt?.toISOString() ?? '',
+        u.updatedAt?.toISOString() ?? '',
+      ]
+        .map(csvCell)
+        .join(',');
+    });
+    downloadBlob(
+      [header.map(csvCell).join(','), ...rows].join('\n'),
+      'text/csv;charset=utf-8;',
+      'semaphore-quest-students.csv'
+    );
+  };
+
+  const handleExportBackupJson = async () => {
+    setExportingBackup(true);
+    setError(null);
+    try {
+      const json = await fetchAdminBackupJson();
+      downloadBlob(json, 'application/json;charset=utf-8;', 'semaphore-quest-backup.json');
+    } catch {
+      setError('Could not export JSON backup.');
+    } finally {
+      setExportingBackup(false);
+    }
   };
 
   return (
@@ -168,19 +243,41 @@ export function AdminDashboard() {
             Admin Grades & Database
           </h1>
           <p className="mt-1 text-sm text-[#9aa5b8]">
-            View all student submissions, grades, and registered accounts stored in Firestore.
+            View and export student submissions, grades, and registered accounts stored on the server.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleExportCsv}
+            onClick={handleExportGradesCsv}
             disabled={filteredSubmissions.length === 0}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#303849] bg-[#1a202c] px-3.5 py-2 text-xs font-medium text-[#dce3ee] hover:bg-[#232b3b] disabled:opacity-50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#303849] bg-[#1a202c] px-3 py-2 text-xs font-medium text-[#dce3ee] hover:bg-[#232b3b] disabled:opacity-50 cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" />
-            Export CSV
+            Grades CSV
+          </button>
+          <button
+            type="button"
+            onClick={handleExportStudentsCsv}
+            disabled={users.length === 0}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#303849] bg-[#1a202c] px-3 py-2 text-xs font-medium text-[#dce3ee] hover:bg-[#232b3b] disabled:opacity-50 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Students CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleExportBackupJson()}
+            disabled={exportingBackup}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#303849] bg-[#1a202c] px-3 py-2 text-xs font-medium text-[#dce3ee] hover:bg-[#232b3b] disabled:opacity-50 cursor-pointer"
+          >
+            {exportingBackup ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            Backup JSON
           </button>
           <button
             type="button"
@@ -308,7 +405,7 @@ export function AdminDashboard() {
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-xs text-[#8d98ac]">
               <Loader2 className="h-4 w-4 animate-spin" />
-              Loading Firestore records…
+              Loading records…
             </div>
           ) : subTab === 'grades' ? (
             filteredSubmissions.length === 0 ? (
@@ -379,7 +476,8 @@ export function AdminDashboard() {
                               type="button"
                               onClick={() => void handleDelete(s.id)}
                               disabled={deletingId === s.id}
-                              aria-label={`Delete submission from ${s.studentName}`}
+                              title="Delete submission (allows student retake)"
+                              aria-label={`Delete submission from ${s.studentName} to allow retake`}
                               className="rounded border border-[#4a262a] p-1 text-[#ff8f8f] hover:bg-[#31181b] disabled:opacity-50 cursor-pointer"
                             >
                               {deletingId === s.id ? (
@@ -496,6 +594,7 @@ export function AdminDashboard() {
                   submission={selectedSub}
                   allSubmissions={submissions}
                   report={reports[selectedSub.id] ?? null}
+                  adminEmail={adminEmail}
                   onReportUpdated={(updated) =>
                     setReports((prev) => ({ ...prev, [updated.submissionId]: updated }))
                   }
